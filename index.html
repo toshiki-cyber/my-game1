@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RC Car - Remote Control</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #1a1a2e;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      font-family: 'Segoe UI', sans-serif;
+      color: #e0e0e0;
+      overflow: hidden;
+    }
+    #game-wrapper {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    #hud {
+      display: flex;
+      gap: 24px;
+      font-size: 16px;
+      background: rgba(0,0,0,0.4);
+      padding: 8px 20px;
+      border-radius: 8px;
+    }
+    #hud span { font-weight: bold; }
+    .hud-val { color: #00e5ff; }
+    canvas {
+      border: 2px solid #333;
+      border-radius: 4px;
+      display: block;
+    }
+    #controls-hint {
+      font-size: 13px;
+      color: #888;
+      text-align: center;
+    }
+    #controls-hint kbd {
+      background: #333;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid #555;
+      font-family: inherit;
+    }
+    #start-screen {
+      position: absolute;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0,0,0,0.75);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      z-index: 10;
+    }
+    #start-screen h1 {
+      font-size: 48px;
+      margin-bottom: 8px;
+      color: #00e5ff;
+      text-shadow: 0 0 20px rgba(0,229,255,0.5);
+    }
+    #start-screen p {
+      font-size: 18px;
+      margin-bottom: 24px;
+      color: #aaa;
+    }
+    #start-screen .press {
+      font-size: 20px;
+      animation: pulse 1.5s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 0.5; }
+      50% { opacity: 1; }
+    }
+  </style>
+</head>
+<body>
+  <div id="game-wrapper">
+    <div id="hud">
+      <div>Speed: <span id="speed-val" class="hud-val">0</span> km/h</div>
+      <div>Lap: <span id="lap-val" class="hud-val">0</span></div>
+      <div>Time: <span id="time-val" class="hud-val">0.0</span>s</div>
+      <div>Best: <span id="best-val" class="hud-val">--</span></div>
+    </div>
+    <canvas id="game"></canvas>
+    <div id="controls-hint">
+      <kbd>↑</kbd> / <kbd>W</kbd> Accelerate &nbsp;
+      <kbd>↓</kbd> / <kbd>S</kbd> Brake/Reverse &nbsp;
+      <kbd>←</kbd> / <kbd>A</kbd> Steer Left &nbsp;
+      <kbd>→</kbd> / <kbd>D</kbd> Steer Right &nbsp;
+      <kbd>Space</kbd> Handbrake
+    </div>
+  </div>
+
+  <div id="start-screen">
+    <h1>🏎️ RC Car</h1>
+    <p>Remote Control Racing</p>
+    <div class="press">Press any key to start</div>
+  </div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 900, H = 640;
+canvas.width = W;
+canvas.height = H;
+
+const speedEl = document.getElementById('speed-val');
+const lapEl = document.getElementById('lap-val');
+const timeEl = document.getElementById('time-val');
+const bestEl = document.getElementById('best-val');
+const startScreen = document.getElementById('start-screen');
+
+// Track definition (oval with chicane)
+function buildTrack() {
+  const cx = W / 2, cy = H / 2;
+  const rx = 340, ry = 230;
+  const points = [];
+  const segments = 200;
+  for (let i = 0; i < segments; i++) {
+    const t = (i / segments) * Math.PI * 2;
+    let x = cx + rx * Math.cos(t);
+    let y = cy + ry * Math.sin(t);
+    // Add chicane on the right side
+    if (t > 5.8 || t < 0.5) {
+      y += Math.sin(t * 6) * 40;
+    }
+    // Add S-curve on left side
+    if (t > 2.8 && t < 3.5) {
+      x += Math.sin((t - 2.8) * 9) * 35;
+    }
+    points.push({ x, y });
+  }
+  return points;
+}
+
+const trackCenter = buildTrack();
+const trackWidth = 70;
+
+// Precompute track edges
+function getTrackEdges() {
+  const inner = [], outer = [];
+  for (let i = 0; i < trackCenter.length; i++) {
+    const next = (i + 1) % trackCenter.length;
+    const dx = trackCenter[next].x - trackCenter[i].x;
+    const dy = trackCenter[next].y - trackCenter[i].y;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    const nx = -dy / len, ny = dx / len;
+    inner.push({ x: trackCenter[i].x + nx * trackWidth, y: trackCenter[i].y + ny * trackWidth });
+    outer.push({ x: trackCenter[i].x - nx * trackWidth, y: trackCenter[i].y - ny * trackWidth });
+  }
+  return { inner, outer };
+}
+const { inner: trackInner, outer: trackOuter } = getTrackEdges();
+
+// Car state
+const car = {
+  x: trackCenter[0].x,
+  y: trackCenter[0].y - 5,
+  angle: Math.PI / 2,
+  speed: 0,
+  angularVel: 0,
+  width: 14,
+  height: 26,
+  drifting: false,
+};
+
+// Input
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  keys[e.code] = true;
+  if (startScreen.style.display !== 'none') {
+    startScreen.style.display = 'none';
+    gameStarted = true;
+    lapStartTime = performance.now();
+  }
+});
+window.addEventListener('keyup', e => {
+  keys[e.key.toLowerCase()] = false;
+  keys[e.code] = false;
+});
+
+let gameStarted = false;
+let lap = 0;
+let lapStartTime = 0;
+let bestLap = Infinity;
+let lastCheckpoint = -1;
+let checkpointsPassed = 0;
+const totalCheckpoints = 4;
+
+function getCheckpointIndex(cp) {
+  return Math.floor(cp * trackCenter.length / totalCheckpoints);
+}
+
+// Find closest track point
+function closestTrackPoint(px, py) {
+  let minD = Infinity, minI = 0;
+  for (let i = 0; i < trackCenter.length; i++) {
+    const dx = trackCenter[i].x - px;
+    const dy = trackCenter[i].y - py;
+    const d = dx * dx + dy * dy;
+    if (d < minD) { minD = d; minI = i; }
+  }
+  return { index: minI, dist: Math.sqrt(minD) };
+}
+
+function isOnTrack(px, py) {
+  const { dist } = closestTrackPoint(px, py);
+  return dist < trackWidth + 5;
+}
+
+// Tire marks
+const tireMarks = [];
+
+function update(dt) {
+  if (!gameStarted) return;
+
+  const accel = keys['arrowup'] || keys['w'];
+  const brake = keys['arrowdown'] || keys['s'];
+  const left = keys['arrowleft'] || keys['a'];
+  const right = keys['arrowright'] || keys['d'];
+  const handbrake = keys[' '] || keys['Space'];
+
+  // Acceleration
+  const onTrack = isOnTrack(car.x, car.y);
+  const maxSpeed = onTrack ? 280 : 120;
+  const accelRate = onTrack ? 200 : 80;
+  const brakeRate = 300;
+  const friction = onTrack ? 0.985 : 0.96;
+
+  if (accel) {
+    car.speed += accelRate * dt;
+  } else if (brake) {
+    car.speed -= brakeRate * dt;
+  }
+
+  car.speed *= friction;
+  car.speed = Math.max(-80, Math.min(maxSpeed, car.speed));
+
+  if (Math.abs(car.speed) < 1) car.speed = 0;
+
+  // Steering
+  const steerAmount = 2.8 * dt;
+  const speedFactor = Math.min(1, Math.abs(car.speed) / 50);
+  car.drifting = false;
+
+  if (left) {
+    car.angularVel -= steerAmount * speedFactor;
+  }
+  if (right) {
+    car.angularVel += steerAmount * speedFactor;
+  }
+
+  if (handbrake && Math.abs(car.speed) > 30) {
+    car.drifting = true;
+    car.speed *= 0.995;
+    car.angularVel *= 1.05;
+    // Add tire marks
+    const cos = Math.cos(car.angle);
+    const sin = Math.sin(car.angle);
+    const rearX = car.x - cos * 10;
+    const rearY = car.y - sin * 10;
+    tireMarks.push({ x: rearX - sin * 5, y: rearY + cos * 5, age: 0 });
+    tireMarks.push({ x: rearX + sin * 5, y: rearY - cos * 5, age: 0 });
+    if (tireMarks.length > 800) tireMarks.splice(0, 2);
+  }
+
+  car.angularVel *= handbrake ? 0.95 : 0.88;
+  car.angle += car.angularVel;
+
+  // Move
+  car.x += Math.cos(car.angle) * car.speed * dt;
+  car.y += Math.sin(car.angle) * car.speed * dt;
+
+  // Boundary
+  car.x = Math.max(10, Math.min(W - 10, car.x));
+  car.y = Math.max(10, Math.min(H - 10, car.y));
+
+  // Age tire marks
+  for (let i = tireMarks.length - 1; i >= 0; i--) {
+    tireMarks[i].age += dt;
+    if (tireMarks[i].age > 5) tireMarks.splice(i, 1);
+  }
+
+  // Checkpoint / lap tracking
+  const { index } = closestTrackPoint(car.x, car.y);
+  for (let cp = 0; cp < totalCheckpoints; cp++) {
+    const cpIdx = getCheckpointIndex(cp);
+    const range = 8;
+    if (Math.abs(index - cpIdx) < range && cp === (lastCheckpoint + 1) % totalCheckpoints) {
+      lastCheckpoint = cp;
+      checkpointsPassed++;
+      if (cp === 0 && checkpointsPassed > totalCheckpoints) {
+        lap++;
+        const lapTime = (performance.now() - lapStartTime) / 1000;
+        if (lapTime < bestLap) bestLap = lapTime;
+        lapStartTime = performance.now();
+        checkpointsPassed = 1;
+      }
+    }
+  }
+}
+
+function drawTrack() {
+  // Grass
+  ctx.fillStyle = '#2d5a27';
+  ctx.fillRect(0, 0, W, H);
+
+  // Grass texture
+  ctx.fillStyle = '#265222';
+  for (let i = 0; i < 120; i++) {
+    const gx = (i * 137.5 + 50) % W;
+    const gy = (i * 97.3 + 30) % H;
+    ctx.fillRect(gx, gy, 3, 3);
+  }
+
+  // Track surface
+  ctx.beginPath();
+  ctx.moveTo(trackOuter[0].x, trackOuter[0].y);
+  for (let i = 1; i < trackOuter.length; i++) {
+    ctx.lineTo(trackOuter[i].x, trackOuter[i].y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = '#444';
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(trackInner[0].x, trackInner[0].y);
+  for (let i = 1; i < trackInner.length; i++) {
+    ctx.lineTo(trackInner[i].x, trackInner[i].y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = '#2d5a27';
+  ctx.fill();
+
+  // Track borders (curbs)
+  function drawCurb(points, color1, color2) {
+    for (let i = 0; i < points.length - 1; i++) {
+      ctx.beginPath();
+      ctx.moveTo(points[i].x, points[i].y);
+      ctx.lineTo(points[i + 1].x, points[i + 1].y);
+      ctx.strokeStyle = i % 6 < 3 ? color1 : color2;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+  }
+  drawCurb(trackInner, '#cc0000', '#ffffff');
+  drawCurb(trackOuter, '#cc0000', '#ffffff');
+
+  // Start/finish line
+  const s0 = trackCenter[0];
+  const si = trackInner[0];
+  const so = trackOuter[0];
+  ctx.beginPath();
+  ctx.moveTo(si.x, si.y);
+  ctx.lineTo(so.x, so.y);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([6, 6]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Center line (dashed)
+  ctx.beginPath();
+  ctx.moveTo(trackCenter[0].x, trackCenter[0].y);
+  for (let i = 1; i < trackCenter.length; i++) {
+    ctx.lineTo(trackCenter[i].x, trackCenter[i].y);
+  }
+  ctx.closePath();
+  ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([10, 15]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawTireMarks() {
+  for (const mark of tireMarks) {
+    const alpha = Math.max(0, 1 - mark.age / 5) * 0.4;
+    ctx.fillStyle = `rgba(30,30,30,${alpha})`;
+    ctx.fillRect(mark.x - 1.5, mark.y - 1.5, 3, 3);
+  }
+}
+
+function drawCar() {
+  ctx.save();
+  ctx.translate(car.x, car.y);
+  ctx.rotate(car.angle);
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(-car.width / 2 + 2, -car.height / 2 + 2, car.width, car.height);
+
+  // Body
+  const bodyGrad = ctx.createLinearGradient(0, -car.height / 2, 0, car.height / 2);
+  bodyGrad.addColorStop(0, '#e53935');
+  bodyGrad.addColorStop(0.5, '#ff5252');
+  bodyGrad.addColorStop(1, '#c62828');
+  ctx.fillStyle = bodyGrad;
+  ctx.beginPath();
+  ctx.roundRect(-car.width / 2, -car.height / 2, car.width, car.height, 3);
+  ctx.fill();
+
+  // Windshield
+  ctx.fillStyle = 'rgba(100,180,255,0.6)';
+  ctx.fillRect(-car.width / 2 + 2, -car.height / 2 + 3, car.width - 4, 6);
+
+  // Rear
+  ctx.fillStyle = '#8b0000';
+  ctx.fillRect(-car.width / 2 + 1, car.height / 2 - 4, car.width - 2, 3);
+
+  // Racing stripe
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.fillRect(-1.5, -car.height / 2, 3, car.height);
+
+  // Headlights
+  if (car.speed > 5) {
+    ctx.fillStyle = '#ffeb3b';
+    ctx.beginPath();
+    ctx.arc(-car.width / 2 + 2, -car.height / 2 + 1, 2, 0, Math.PI * 2);
+    ctx.arc(car.width / 2 - 2, -car.height / 2 + 1, 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Brake lights
+  if (keys['arrowdown'] || keys['s']) {
+    ctx.fillStyle = '#ff0000';
+    ctx.shadowColor = '#ff0000';
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.arc(-car.width / 2 + 2, car.height / 2 - 1, 2, 0, Math.PI * 2);
+    ctx.arc(car.width / 2 - 2, car.height / 2 - 1, 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  // Drift sparks
+  if (car.drifting) {
+    ctx.fillStyle = '#ffeb3b';
+    for (let i = 0; i < 3; i++) {
+      const sx = (Math.random() - 0.5) * car.width;
+      const sy = car.height / 2 + Math.random() * 5;
+      ctx.fillRect(sx, sy, 2, 2);
+    }
+  }
+
+  ctx.restore();
+
+  // Headlight beams
+  if (car.speed > 20) {
+    ctx.save();
+    ctx.translate(car.x, car.y);
+    ctx.rotate(car.angle);
+    const beamGrad = ctx.createRadialGradient(0, -car.height / 2, 5, 0, -car.height / 2 - 50, 50);
+    beamGrad.addColorStop(0, 'rgba(255,255,200,0.12)');
+    beamGrad.addColorStop(1, 'rgba(255,255,200,0)');
+    ctx.fillStyle = beamGrad;
+    ctx.beginPath();
+    ctx.moveTo(-12, -car.height / 2);
+    ctx.lineTo(12, -car.height / 2);
+    ctx.lineTo(25, -car.height / 2 - 60);
+    ctx.lineTo(-25, -car.height / 2 - 60);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawMinimap() {
+  const mw = 120, mh = 85;
+  const mx = W - mw - 10, my = H - mh - 10;
+  const sx = mw / W, sy = mh / H;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(mx - 2, my - 2, mw + 4, mh + 4);
+
+  // Track on minimap
+  ctx.beginPath();
+  for (let i = 0; i < trackCenter.length; i++) {
+    const px = mx + trackCenter[i].x * sx;
+    const py = my + trackCenter[i].y * sy;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.strokeStyle = '#666';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Car dot
+  ctx.fillStyle = '#ff5252';
+  ctx.beginPath();
+  ctx.arc(mx + car.x * sx, my + car.y * sy, 3, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  drawTrack();
+  drawTireMarks();
+  drawCar();
+  drawMinimap();
+
+  // HUD update
+  speedEl.textContent = Math.abs(Math.round(car.speed * 0.36));
+  lapEl.textContent = lap;
+  if (gameStarted) {
+    const elapsed = (performance.now() - lapStartTime) / 1000;
+    timeEl.textContent = elapsed.toFixed(1);
+  }
+  bestEl.textContent = bestLap < Infinity ? bestLap.toFixed(2) + 's' : '--';
+}
+
+let lastTime = performance.now();
+function gameLoop(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+  update(dt);
+  render();
+  requestAnimationFrame(gameLoop);
+}
+
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
